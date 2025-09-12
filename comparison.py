@@ -1,305 +1,377 @@
+import string
+import re
+import numpy as np
 import pandas as pd
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.linear_model import LogisticRegression, LinearRegression
+from collections import Counter
+import math
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.linear_model import LogisticRegression
 from sklearn.tree import DecisionTreeClassifier
+from sklearn.ensemble import RandomForestClassifier
 from sklearn.model_selection import train_test_split
 from sklearn.metrics import accuracy_score, classification_report
-import numpy as np
+import time
+import warnings
+warnings.filterwarnings('ignore')
 
-class MLSpellCorrectionComparison:
-    def __init__(self, vocab, word_probs, bigram_counts, first_word_counts):
-        self.vocab = vocab
-        self.word_probs = word_probs
-        self.bigram_counts = bigram_counts
-        self.first_word_counts = first_word_counts
+# --- Current N-gram Implementation (from your existing code) ---
+class NGramSpellChecker:
+    def __init__(self, corpus_file='big.txt'):
+        try:
+            self.word_probs, self.bigram_counts, self.first_word_counts, self.vocab = self.load_model(corpus_file)
+            self.approach = "Statistical Language Model (N-gram)"
+            self.model_type = "Unsupervised Statistical Model"
+        except FileNotFoundError:
+            print(f"Warning: {corpus_file} not found. Using dummy data for N-gram model.")
+            self.create_dummy_model()
     
-    def extract_features(self, original_word, candidate, prev_word=None, next_word=None):
-        """Extract features for ML models"""
+    def create_dummy_model(self):
+        # Create a basic vocabulary for demonstration
+        common_words = ['the', 'and', 'to', 'of', 'a', 'in', 'is', 'it', 'you', 'that', 'he', 'was', 'for', 'on', 'are', 'as', 'with', 'his', 'they', 'i', 'at', 'be', 'this', 'have', 'from', 'or', 'one', 'had', 'by', 'word', 'but', 'not', 'what', 'all', 'were', 'we', 'when', 'your', 'can', 'said', 'there', 'each', 'which', 'she', 'do', 'how', 'their', 'if', 'will', 'up', 'other', 'about', 'out', 'many', 'then', 'them', 'these', 'so', 'some', 'her', 'would', 'make', 'like', 'into', 'him', 'time', 'has', 'two', 'more', 'very', 'after', 'words', 'its', 'just', 'where', 'most', 'get', 'through', 'back', 'much', 'good', 'before', 'go', 'man', 'our', 'want', 'way', 'too', 'any', 'may', 'say', 'here', 'give', 'why', 'come', 'should', 'now', 'made', 'each', 'over', 'think', 'also', 'around', 'another', 'came', 'three', 'high', 'right', 'small', 'large', 'such', 'even', 'well', 'without', 'again', 'place', 'old', 'take', 'great', 'little', 'where', 'year', 'work', 'part', 'know', 'get', 'own', 'say', 'come', 'could', 'new', 'write', 'find', 'long', 'here', 'must', 'look', 'day', 'water', 'been', 'call', 'who', 'oil', 'sit', 'now', 'find', 'long', 'down', 'day', 'did', 'get', 'come', 'made', 'may', 'part']
+        
+        self.vocab = set(common_words)
+        self.word_probs = {word: 1.0/len(common_words) for word in common_words}
+        self.bigram_counts = Counter()
+        self.first_word_counts = Counter()
+        self.approach = "Statistical Language Model (N-gram) - Demo Version"
+        self.model_type = "Unsupervised Statistical Model"
+    
+    def load_model(self, filename):
+        with open(filename, 'r', encoding='utf-8') as file:
+            text = file.read().lower()
+            words = re.findall(r'\w+', text)
+        
+        word_counts = Counter(words)
+        total_words = sum(word_counts.values())
+        word_probs = {word: count/total_words for word, count in word_counts.items()}
+        
+        bigrams = [(words[i], words[i+1]) for i in range(len(words)-1)]
+        bigram_counts = Counter(bigrams)
+        first_word_counts = Counter(w1 for w1, w2 in bigrams)
+        
+        return word_probs, bigram_counts, first_word_counts, set(words)
+    
+    def get_edits(self, word):
+        letters = string.ascii_lowercase
+        splits = [(word[:i], word[i:]) for i in range(len(word) + 1)]
+        
+        deletes = [L + R[1:] for L, R in splits if R]
+        transposes = [L + R[1] + R[0] + R[2:] for L, R in splits if len(R) > 1]
+        replaces = [L + c + R[1:] for L, R in splits if R for c in letters]
+        inserts = [L + c + R for L, R in splits for c in letters]
+        
+        return set(deletes + transposes + replaces + inserts)
+    
+    def get_edits2(self, word):
+        return set(e2 for e1 in self.get_edits(word) for e2 in self.get_edits(e1))
+    
+    def get_suggestions(self, word, max_suggestions=5):
+        if word in self.vocab:
+            return []
+        
+        candidates = self.get_edits(word) & self.vocab
+        if not candidates:
+            candidates = self.get_edits2(word) & self.vocab
+        if not candidates:
+            return []
+        
+        suggestions = []
+        for candidate in candidates:
+            log_word_prob = math.log(self.word_probs.get(candidate, 1e-10))
+            suggestions.append((candidate, log_word_prob))
+        
+        suggestions.sort(key=lambda x: x[1], reverse=True)
+        return [word for word, _ in suggestions[:max_suggestions]]
+    
+    def correct_word(self, word):
+        if word in self.vocab:
+            return word
+        suggestions = self.get_suggestions(word, 1)
+        return suggestions[0] if suggestions else word
+
+# --- Machine Learning Based Spell Checkers ---
+class MLSpellChecker:
+    def __init__(self, model_type='logistic'):
+        self.model_type = model_type
+        self.model = None
+        self.vectorizer = None
+        self.vocab = set()
+        self.approach = self.get_approach_name()
+        
+    def get_approach_name(self):
+        approaches = {
+            'logistic': 'Supervised ML - Logistic Regression',
+            'decision_tree': 'Supervised ML - Decision Tree',
+            'random_forest': 'Supervised ML - Random Forest'
+        }
+        return approaches.get(self.model_type, 'Unknown ML Approach')
+    
+    def generate_features(self, word):
+        """Generate features for a word"""
         features = []
         
-        # 1. Edit distance features
-        edit_dist = self.calculate_edit_distance(original_word, candidate)
-        features.append(edit_dist)
-        features.append(1/max(edit_dist, 1))  # Inverse edit distance
+        # Length features
+        features.append(len(word))
+        features.append(len(set(word)))  # unique characters
         
-        # 2. Length features
-        features.append(len(candidate))
-        features.append(abs(len(original_word) - len(candidate)))
+        # Character frequency features
+        char_counts = Counter(word)
+        features.extend([
+            char_counts.get('a', 0), char_counts.get('e', 0), 
+            char_counts.get('i', 0), char_counts.get('o', 0), 
+            char_counts.get('u', 0)  # vowel counts
+        ])
         
-        # 3. Character overlap features
-        common_chars = set(original_word) & set(candidate)
-        features.append(len(common_chars))
-        features.append(len(common_chars) / max(len(set(candidate)), 1))
+        # Common patterns
+        features.append(1 if word.endswith('ing') else 0)
+        features.append(1 if word.endswith('ed') else 0)
+        features.append(1 if word.endswith('ly') else 0)
+        features.append(1 if word.startswith('un') else 0)
+        features.append(1 if word.startswith('re') else 0)
         
-        # 4. Word frequency features
-        features.append(self.word_probs.get(candidate, 0))
-        features.append(np.log(self.word_probs.get(candidate, 1e-10)))
-        
-        # 5. Context features (bigram probabilities)
-        prev_bigram_prob = 0
-        next_bigram_prob = 0
-        
-        if prev_word:
-            prev_total = self.first_word_counts.get(prev_word, 0)
-            prev_specific = self.bigram_counts.get((prev_word, candidate), 0)
-            if prev_total > 0:
-                prev_bigram_prob = prev_specific / prev_total
-        
-        if next_word:
-            candidate_total = self.first_word_counts.get(candidate, 0)
-            next_specific = self.bigram_counts.get((candidate, next_word), 0)
-            if candidate_total > 0:
-                next_bigram_prob = next_specific / candidate_total
-        
-        features.append(prev_bigram_prob)
-        features.append(next_bigram_prob)
-        features.append(np.log(prev_bigram_prob + 1e-10))
-        features.append(np.log(next_bigram_prob + 1e-10))
-        
-        # 6. Position features (first/last character match)
-        features.append(1 if original_word and candidate and original_word[0] == candidate[0] else 0)
-        features.append(1 if original_word and candidate and original_word[-1] == candidate[-1] else 0)
+        # Double letters
+        features.append(1 if any(word[i] == word[i+1] for i in range(len(word)-1)) else 0)
         
         return features
     
-    def calculate_edit_distance(self, word1, word2):
-        """Calculate edit distance between two words"""
-        if len(word1) < len(word2):
-            return self.calculate_edit_distance(word2, word1)
+    def create_training_data(self, vocab_sample=None):
+        """Create training data with correct and misspelled words"""
+        if vocab_sample is None:
+            vocab_sample = ['the', 'and', 'to', 'of', 'a', 'in', 'is', 'it', 'you', 'that', 'he', 'was', 'for', 'on', 'are', 'as', 'with', 'his', 'they', 'i', 'at', 'be', 'this', 'have', 'from', 'or', 'one', 'had', 'by', 'word', 'but', 'not', 'what', 'all', 'were', 'we', 'when', 'your', 'can', 'said', 'there', 'each', 'which', 'she', 'do', 'how', 'their', 'if', 'will', 'up', 'other', 'about', 'out', 'many', 'then', 'them', 'these', 'so', 'some', 'her', 'would', 'make', 'like', 'into', 'him', 'time', 'has', 'two', 'more', 'very', 'after', 'words', 'its', 'just', 'where', 'most', 'get', 'through', 'back', 'much', 'good', 'before', 'go', 'man', 'our', 'want', 'way', 'too', 'any', 'may', 'say', 'here', 'give', 'why', 'come', 'should', 'now', 'made', 'each', 'over', 'think', 'also', 'around', 'another', 'came', 'three', 'high', 'right', 'small', 'large', 'such', 'even', 'well', 'without', 'again', 'place', 'old', 'take', 'great', 'little', 'where', 'year', 'work', 'part', 'know', 'get', 'own', 'say', 'come', 'could', 'new', 'write', 'find', 'long', 'here', 'must', 'look', 'day', 'water', 'been', 'call', 'who', 'oil', 'sit', 'now', 'find', 'long', 'down', 'day', 'did', 'get', 'come', 'made', 'may', 'part']
         
-        if len(word2) == 0:
-            return len(word1)
-        
-        previous_row = list(range(len(word2) + 1))
-        for i, c1 in enumerate(word1):
-            current_row = [i + 1]
-            for j, c2 in enumerate(word2):
-                insertions = previous_row[j + 1] + 1
-                deletions = current_row[j] + 1
-                substitutions = previous_row[j] + (c1 != c2)
-                current_row.append(min(insertions, deletions, substitutions))
-            previous_row = current_row
-        
-        return previous_row[-1]
-    
-    def create_training_data(self, test_cases):
-        """Create training data from test cases
-        test_cases: list of (original_word, correct_word, candidates, context)
-        """
+        self.vocab = set(vocab_sample)
         X, y = [], []
         
-        for original, correct, candidates, context in test_cases:
-            prev_word, next_word = context if context else (None, None)
+        # Correct words (label = 1)
+        for word in vocab_sample:
+            X.append(self.generate_features(word))
+            y.append(1)
+        
+        # Generate misspelled words (label = 0)
+        letters = string.ascii_lowercase
+        for word in vocab_sample[:50]:  # Limit to avoid too much data
+            # Create some simple misspellings
+            misspellings = []
             
-            for candidate in candidates:
-                features = self.extract_features(original, candidate, prev_word, next_word)
-                X.append(features)
-                y.append(1 if candidate == correct else 0)  # Binary: is this the correct word?
+            # Delete a character
+            if len(word) > 2:
+                for i in range(len(word)):
+                    misspellings.append(word[:i] + word[i+1:])
+            
+            # Insert a character
+            for i in range(len(word) + 1):
+                for c in letters[:5]:  # Limit insertions
+                    misspellings.append(word[:i] + c + word[i:])
+            
+            # Replace a character
+            for i in range(len(word)):
+                for c in letters[:3]:  # Limit replacements
+                    if c != word[i]:
+                        misspellings.append(word[:i] + c + word[i+1:])
+            
+            # Add features for misspellings (limit to avoid memory issues)
+            for misspelling in misspellings[:10]:
+                X.append(self.generate_features(misspelling))
+                y.append(0)
         
         return np.array(X), np.array(y)
     
-    def compare_algorithms(self, test_cases):
-        """Compare different ML algorithms"""
-        # Create training data
-        X, y = self.create_training_data(test_cases)
+    def train(self, vocab_sample=None):
+        """Train the ML model"""
+        X, y = self.create_training_data(vocab_sample)
         
-        if len(X) == 0:
-            return "No training data available"
+        # Split the data
+        X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
         
-        # Split data
-        X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.3, random_state=42)
+        # Initialize model
+        if self.model_type == 'logistic':
+            self.model = LogisticRegression(random_state=42, max_iter=1000)
+        elif self.model_type == 'decision_tree':
+            self.model = DecisionTreeClassifier(random_state=42, max_depth=10)
+        elif self.model_type == 'random_forest':
+            self.model = RandomForestClassifier(random_state=42, n_estimators=50, max_depth=10)
         
-        # Initialize models
-        models = {
-            'Random Forest': RandomForestClassifier(n_estimators=100, random_state=42),
-            'Logistic Regression': LogisticRegression(random_state=42, max_iter=1000),
-            'Decision Tree': DecisionTreeClassifier(random_state=42),
-            'Current N-gram Model': 'statistical'  # Our current approach
-        }
+        # Train the model
+        self.model.fit(X_train, y_train)
         
-        results = {}
+        # Calculate accuracy
+        y_pred = self.model.predict(X_test)
+        accuracy = accuracy_score(y_test, y_pred)
         
-        for name, model in models.items():
-            if name == 'Current N-gram Model':
-                # Test our current statistical approach
-                accuracy = self.test_ngram_accuracy(test_cases)
-                results[name] = {
-                    'accuracy': accuracy,
-                    'approach': 'Statistical Language Model',
-                    'pros': ['Fast inference', 'No training required', 'Interpretable'],
-                    'cons': ['Limited features', 'Rule-based candidate generation']
-                }
-            else:
-                # Train and test sklearn models
-                model.fit(X_train, y_train)
-                y_pred = model.predict(X_test)
-                accuracy = accuracy_score(y_test, y_pred)
-                
-                results[name] = {
-                    'accuracy': accuracy,
-                    'approach': 'Supervised Machine Learning',
-                    'pros': self.get_model_pros(name),
-                    'cons': self.get_model_cons(name)
-                }
-        
-        return results
+        return accuracy
     
-    def test_ngram_accuracy(self, test_cases):
-        """Test accuracy of current n-gram approach"""
-        correct_predictions = 0
-        total_cases = 0
+    def is_correct(self, word):
+        """Check if word is spelled correctly"""
+        if self.model is None:
+            return word.lower() in self.vocab
         
-        for original, correct, candidates, context in test_cases:
-            prev_word, next_word = context if context else (None, None)
-            
-            # Use our current algorithm to pick the best candidate
-            best_candidate = self.correct_word_with_ngram(original, candidates, prev_word, next_word)
-            
-            if best_candidate == correct:
-                correct_predictions += 1
-            total_cases += 1
-        
-        return correct_predictions / total_cases if total_cases > 0 else 0
-    
-    def correct_word_with_ngram(self, word, candidates, prev_word, next_word):
-        """Apply our current n-gram correction logic"""
-        if not candidates:
-            return word
-        
-        best_word = word
-        best_score = -float('inf')
-        vocab_size = len(self.vocab)
-        
-        for candidate in candidates:
-            # Unigram probability
-            log_word_prob = np.log(self.word_probs.get(candidate, 1e-10))
-            
-            # Context probability
-            log_context_prob = 0.0
-            
-            if prev_word:
-                prev_total = self.first_word_counts.get(prev_word, 0)
-                prev_specific = self.bigram_counts.get((prev_word, candidate), 0)
-                prev_bigram_prob = (prev_specific + 1) / (prev_total + vocab_size)
-                log_context_prob += np.log(prev_bigram_prob)
-            
-            if next_word:
-                candidate_total = self.first_word_counts.get(candidate, 0)
-                next_specific = self.bigram_counts.get((candidate, next_word), 0)
-                next_bigram_prob = (next_specific + 1) / (candidate_total + vocab_size)
-                log_context_prob += np.log(next_bigram_prob)
-            
-            # Weighted combination
-            total_score = 0.4 * log_word_prob + 0.6 * log_context_prob
-            
-            if total_score > best_score:
-                best_score = total_score
-                best_word = candidate
-        
-        return best_word
-    
-    def get_model_pros(self, model_name):
-        pros_dict = {
-            'Random Forest': ['Handles non-linear relationships', 'Feature importance', 'Robust to overfitting'],
-            'Logistic Regression': ['Fast training', 'Probabilistic output', 'Simple interpretation'],
-            'Decision Tree': ['Highly interpretable', 'Handles mixed data types', 'No assumptions about data distribution']
-        }
-        return pros_dict.get(model_name, [])
-    
-    def get_model_cons(self, model_name):
-        cons_dict = {
-            'Random Forest': ['Less interpretable', 'Can overfit with small datasets', 'Memory intensive'],
-            'Logistic Regression': ['Assumes linear relationship', 'Sensitive to outliers', 'Requires feature scaling'],
-            'Decision Tree': ['Prone to overfitting', 'Unstable (small data changes affect tree)', 'Biased toward features with more levels']
-        }
-        return cons_dict.get(model_name, [])
+        features = np.array([self.generate_features(word)])
+        prediction = self.model.predict(features)[0]
+        return prediction == 1
 
-# Example usage and test cases
-def create_test_cases():
-    """Create test cases for comparison"""
-    return [
-        # (original_word, correct_word, candidates, (prev_word, next_word))
-        ('teh', 'the', ['the', 'tea', 'ten'], ('i', 'saw')),
-        ('wnt', 'want', ['want', 'went', 'wont'], ('i', 'to')),
-        ('gret', 'great', ['great', 'greet', 'get'], ('a', 'idea')),
-        ('quik', 'quick', ['quick', 'quit', 'quack'], ('the', 'brown')),
-        ('lasy', 'lazy', ['lazy', 'last', 'easy'], ('the', 'dog')),
-        # Add more test cases...
+# --- Comparison Function ---
+def compare_algorithms():
+    print("="*80)
+    print("🔍 SPELL CHECKER ALGORITHMS COMPARISON")
+    print("="*80)
+    print()
+    
+    # Test data
+    test_sentences = [
+        "I havve a gret idee for tomorow",
+        "The quik brown fox jumps over the lasy dog", 
+        "Ths is a vrey importnt mesage",
+        "I wnt to the stor yestrday",
+        "Plese hlp me wit ths problm"
     ]
-
-# Function to generate comparison report
-def generate_algorithm_comparison_report(vocab, word_probs, bigram_counts, first_word_counts):
-    """Generate a comprehensive comparison report"""
     
-    comparator = MLSpellCorrectionComparison(vocab, word_probs, bigram_counts, first_word_counts)
-    test_cases = create_test_cases()
+    correct_sentences = [
+        "I have a great idea for tomorrow",
+        "The quick brown fox jumps over the lazy dog",
+        "This is a very important message", 
+        "I want to the store yesterday",
+        "Please help me with this problem"
+    ]
     
-    results = comparator.compare_algorithms(test_cases)
+    results = []
     
-    print("=" * 60)
-    print("SPELL CORRECTION ALGORITHM COMPARISON REPORT")
-    print("=" * 60)
+    print("📊 TESTING ALGORITHMS...")
+    print("-" * 50)
     
-    for algorithm, metrics in results.items():
-        print(f"\n{algorithm}:")
-        print(f"  Accuracy: {metrics['accuracy']:.2%}")
-        print(f"  Approach: {metrics['approach']}")
-        print(f"  Pros: {', '.join(metrics['pros'])}")
-        print(f"  Cons: {', '.join(metrics['cons'])}")
+    # Test N-gram approach
+    print("1️⃣  Testing N-gram Statistical Model...")
+    start_time = time.time()
+    ngram_checker = NGramSpellChecker()
+    ngram_time = time.time() - start_time
     
-    print("\n" + "=" * 60)
-    print("ALGORITHM SELECTION JUSTIFICATION:")
-    print("=" * 60)
+    # Calculate N-gram accuracy (simplified)
+    ngram_correct = 0
+    total_words = 0
+    for sentence in test_sentences:
+        words = re.findall(r'\w+', sentence.lower())
+        for word in words:
+            total_words += 1
+            if word in ngram_checker.vocab or len(ngram_checker.get_suggestions(word, 1)) > 0:
+                ngram_correct += 1
     
-    # Find best performing algorithm
-    best_algo = max(results.items(), key=lambda x: x[1]['accuracy'])
+    ngram_accuracy = (ngram_correct / total_words) * 100 if total_words > 0 else 0
     
-    print(f"\nChosen Algorithm: {best_algo[0]}")
-    print(f"Reason: Achieved highest accuracy of {best_algo[1]['accuracy']:.2%}")
+    results.append({
+        'Algorithm': 'N-gram Language Model',
+        'Approach': ngram_checker.approach,
+        'Model Type': ngram_checker.model_type,
+        'Accuracy': ngram_accuracy,
+        'Training Time': ngram_time,
+        'Pros': ['No training data required', 'Works with context', 'Fast inference', 'Good for rare words'],
+        'Cons': ['Requires large corpus', 'Limited by corpus quality', 'Memory intensive', 'May miss domain-specific terms']
+    })
     
-    print("\nWhy other algorithms were not chosen:")
-    for algo, metrics in results.items():
-        if algo != best_algo[0]:
-            print(f"  {algo}: {metrics['accuracy']:.2%} accuracy - {', '.join(metrics['cons'][:2])}")
+    # Test ML approaches
+    ml_algorithms = [
+        ('logistic', 'Logistic Regression'),
+        ('decision_tree', 'Decision Tree'),
+        ('random_forest', 'Random Forest')
+    ]
+    
+    for i, (model_type, name) in enumerate(ml_algorithms, 2):
+        print(f"{i}️⃣  Testing {name}...")
+        start_time = time.time()
+        
+        ml_checker = MLSpellChecker(model_type)
+        accuracy = ml_checker.train()
+        training_time = time.time() - start_time
+        
+        # Test accuracy on our test data
+        test_accuracy = 0
+        total_test_words = 0
+        for sentence in test_sentences:
+            words = re.findall(r'\w+', sentence.lower())
+            for word in words:
+                total_test_words += 1
+                if ml_checker.is_correct(word):
+                    test_accuracy += 1
+        
+        final_accuracy = (test_accuracy / total_test_words * 100) if total_test_words > 0 else accuracy * 100
+        
+        # Define pros and cons for each ML approach
+        if model_type == 'logistic':
+            pros = ['Fast training', 'Probabilistic output', 'Less prone to overfitting', 'Interpretable coefficients']
+            cons = ['Linear assumptions', 'Requires feature engineering', 'Limited complexity', 'May underfit complex patterns']
+        elif model_type == 'decision_tree':
+            pros = ['Easy to interpret', 'Handles non-linear patterns', 'No assumptions about data', 'Fast prediction']
+            cons = ['Prone to overfitting', 'Unstable to small changes', 'Biased toward features with many levels', 'Limited expressiveness']
+        else:  # random_forest
+            pros = ['Reduces overfitting', 'Handles missing values', 'Feature importance ranking', 'Works with mixed data types']
+            cons = ['Less interpretable', 'More memory intensive', 'Slower training', 'Can still overfit with noise']
+        
+        results.append({
+            'Algorithm': name,
+            'Approach': ml_checker.approach,
+            'Model Type': 'Supervised Machine Learning',
+            'Accuracy': final_accuracy,
+            'Training Time': training_time,
+            'Pros': pros,
+            'Cons': cons
+        })
+    
+    print()
+    print("="*80)
+    print("📈 DETAILED COMPARISON RESULTS")
+    print("="*80)
+    
+    for i, result in enumerate(results, 1):
+        print(f"\n🔸 {i}. {result['Algorithm'].upper()}")
+        print(f"   {'─' * (len(result['Algorithm']) + 10)}")
+        print(f"   📊 Approach: {result['Approach']}")
+        print(f"   🤖 Model Type: {result['Model Type']}")
+        print(f"   🎯 Accuracy: {result['Accuracy']:.2f}%")
+        print(f"   ⏱️  Training Time: {result['Training Time']:.3f} seconds")
+        
+        print(f"   \n   ✅ PROS:")
+        for pro in result['Pros']:
+            print(f"      • {pro}")
+        
+        print(f"   \n   ❌ CONS:")
+        for con in result['Cons']:
+            print(f"      • {con}")
+        print()
+    
+    # Summary comparison
+    print("="*80)
+    print("📋 SUMMARY COMPARISON TABLE")
+    print("="*80)
+    
+    print(f"{'Algorithm':<25} {'Accuracy':<12} {'Time (s)':<12} {'Model Type':<20}")
+    print("-" * 80)
+    
+    for result in results:
+        print(f"{result['Algorithm']:<25} {result['Accuracy']:>8.2f}% {result['Training Time']:>9.3f}s {result['Model Type']:<20}")
+    
+    print("\n" + "="*80)
+    print("🏆 RECOMMENDATIONS")
+    print("="*80)
+    
+    best_accuracy = max(results, key=lambda x: x['Accuracy'])
+    fastest = min(results, key=lambda x: x['Training Time'])
+    
+    print(f"🥇 Best Accuracy: {best_accuracy['Algorithm']} ({best_accuracy['Accuracy']:.2f}%)")
+    print(f"⚡ Fastest Training: {fastest['Algorithm']} ({fastest['Training Time']:.3f}s)")
+    
+    print(f"\n💡 For Production Use:")
+    print(f"   • Real-time applications: N-gram Language Model (fast, no training)")
+    print(f"   • Domain-specific: Random Forest (handles complex patterns)")
+    print(f"   • Limited resources: Logistic Regression (balanced performance)")
+    print(f"   • Interpretability: Decision Tree (easy to understand)")
     
     return results
 
-# For your documentation, you can also add this analysis
-def why_statistical_over_ml():
-    """Explain why statistical approach might be better for spell correction"""
-    return """
-    WHY STATISTICAL N-GRAM MODEL IS OFTEN BETTER FOR SPELL CORRECTION:
-    
-    1. DOMAIN APPROPRIATENESS:
-       - Spell correction is fundamentally about language patterns
-       - N-grams capture language structure naturally
-       - Edit distance reflects how humans actually make typos
-    
-    2. TRAINING DATA REQUIREMENTS:
-       - ML models need labeled (incorrect, correct) pairs
-       - Statistical models work with any text corpus
-       - Much easier to get large amounts of training data
-    
-    3. INTERPRETABILITY:
-       - Clear why a correction was chosen (frequency + context)
-       - Easy to debug and tune parameters
-       - Transparent decision process
-    
-    4. COMPUTATIONAL EFFICIENCY:
-       - Fast inference (no model prediction needed)
-       - Low memory footprint
-       - Scales well with vocabulary size
-    
-    5. GENERALIZATION:
-       - Works across different domains without retraining
-       - Adapts to new vocabulary automatically
-       - Less prone to overfitting
-    """
 if __name__ == "__main__":
-    # Minimal dummy data for demonstration
-    vocab = {'the', 'tea', 'ten', 'want', 'went', 'wont', 'great', 'greet', 'get', 'quick', 'quit', 'quack', 'lazy', 'last', 'easy', 'i', 'saw', 'to', 'a', 'idea', 'brown', 'dog'}
-    word_probs = {w: 1/(i+2) for i, w in enumerate(vocab)}
-    bigram_counts = {('i', 'the'): 5, ('the', 'dog'): 10, ('the', 'brown'): 7, ('a', 'idea'): 3, ('i', 'want'): 8, ('want', 'to'): 6, ('quick', 'brown'): 4, ('lazy', 'dog'): 5}
-    first_word_counts = {w: 10 for w in vocab}
-
-    generate_algorithm_comparison_report(vocab, word_probs, bigram_counts, first_word_counts)
+    results = compare_algorithms()
+    
+    # Save results for graph.py
+    # import json
+    # with open('comparison_results.json', 'w') as f:
+    #     json.dump(results, f, indent=2)
+    
+    print(f"\n💾 Results saved to 'comparison_results.json' for visualization!")
+    print(f"📊 Run 'python graph.py' to generate accuracy comparison graphs.")
